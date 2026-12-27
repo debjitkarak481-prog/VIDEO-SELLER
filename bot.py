@@ -67,6 +67,8 @@ DB_STATE = {
 user_states = {}
 admin_panel_msgs = {}
 db_lock = threading.Lock()
+polling_started = False
+polling_lock = threading.Lock()
 
 # --- TELEGRAM CHANNEL DATABASE LOGIC ---
 def load_db():
@@ -1125,12 +1127,43 @@ def home():
     return "Bot status: Running on Render!"
 
 def run_bot_polling():
-    bot.remove_webhook()
-    bot.infinity_polling(timeout=20, long_polling_timeout=10, skip_pending=True)
+    global polling_started
+    with polling_lock:
+        if polling_started:
+            return
+        polling_started = True
 
-if __name__ == "__main__":
+    backoff = 5
+    while True:
+        try:
+            try:
+                bot.remove_webhook()
+            except Exception:
+                pass
+            bot.infinity_polling(
+                timeout=20,
+                long_polling_timeout=10,
+                skip_pending=True,
+                allowed_updates=["message", "callback_query"],
+            )
+            backoff = 5
+        except Exception as e:
+            err = str(e)
+            if "409" in err or "Conflict" in err:
+                print(f"[Polling] 409 Conflict detected, waiting {backoff}s for other instance to stop...")
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+            else:
+                print(f"[Polling] Error: {e}. Retrying in 5s...")
+                time.sleep(5)
+
+def start_background_threads():
     threading.Thread(target=run_bot_polling, daemon=True).start()
     threading.Thread(target=auto_broadcast_worker, daemon=True).start()
     threading.Thread(target=qr_expiry_watcher, daemon=True).start()
+
+start_background_threads()
+
+if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
