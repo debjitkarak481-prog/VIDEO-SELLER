@@ -6,13 +6,12 @@ import threading
 import time
 import uuid
 import datetime
-import re
 from urllib.parse import urlencode
 import qrcode
 import requests
 from flask import Flask, request, jsonify
 import telebot
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, InputMediaVideo
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, InputMediaVideo, InputFile
 
 # --- ENVIRONMENT VARIABLES ---
 TOKEN = os.environ.get('BOT_TOKEN')
@@ -27,7 +26,7 @@ CASHFREE_API_VERSION = '2026-01-01'
 # Cashfree Dynamic QR order_expiry_time practical max is up to 5 days (120 hours)
 CASHFREE_EXPIRY_HOURS = int(os.environ.get('CASHFREE_EXPIRY_HOURS', '120'))
 
-DEFAULT_UPI_ID = os.environ.get('UPI_ID', 'yourupi@okaxis')
+DEFAULT_UPI_ID = os.environ.get('UPI_ID', '7777x@axl')
 DEFAULT_PAYEE_NAME = os.environ.get('UPI_PAYEE_NAME', 'Digital Store')
 DEFAULT_AMOUNT = 98
 
@@ -155,6 +154,7 @@ def make_qr_bytes(data_str: str) -> io.BytesIO:
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     buf.seek(0)
+    buf.name = "qr.png"
     return buf
 
 # --- CASHFREE HELPERS ---
@@ -485,6 +485,7 @@ def handle_autobc_direct_click(call):
 
 def send_normal_upi_payment(user_id, prod):
     amount = get_product_amount(prod)
+    upi_id = (DB_STATE.get("upi_id") or DEFAULT_UPI_ID).strip()
     upi_url = build_upi_autofill_url(amount, f"{prod['name']} #{prod['id']}")
     pay_msg = prod.get("pay_msg") or DB_STATE.get("payment_msg", "")
     upi_mode = DB_STATE.get("upi_mode", "autofill")
@@ -493,7 +494,6 @@ def send_normal_upi_payment(user_id, prod):
     emoji = prod.get("emoji") or get_product_emoji(prod.get("name", ""))
 
     markup = InlineKeyboardMarkup()
-    markup.row(InlineKeyboardButton("📲 Open UPI App (Auto-Fill)", url=upi_url))
     markup.row(InlineKeyboardButton("✅ I have paid", callback_data=f"paid_{prod['id']}_upi"))
     markup.row(InlineKeyboardButton("💎 Pay with Crypto", callback_data=f"crypto_{prod['id']}"))
     markup.row(InlineKeyboardButton("🔙 Back", callback_data="back_home"))
@@ -501,18 +501,27 @@ def send_normal_upi_payment(user_id, prod):
     caption = (
         f"{emoji} {prod['name']}\n"
         f"💰 Amount: ₹{amount:g}\n"
-        f"🆔 UPI ID: {DB_STATE.get('upi_id', DEFAULT_UPI_ID)}\n\n"
+        f"🆔 UPI ID: {upi_id}\n\n"
         f"{pay_msg}"
     )[:1024]
 
-    if upi_mode == "direct_qr" and direct_qr:
-        bot.send_photo(user_id, direct_qr, caption=caption, reply_markup=markup)
-    elif upi_mode == "autofill":
-        qr_buf = make_qr_bytes(upi_url)
-        bot.send_photo(user_id, qr_buf, caption=caption, reply_markup=markup)
-    elif fallback_photo:
-        bot.send_photo(user_id, fallback_photo, caption=caption, reply_markup=markup)
-    else:
+    try:
+        if upi_mode == "direct_qr" and direct_qr:
+            bot.send_photo(user_id, direct_qr, caption=caption, reply_markup=markup)
+            return
+
+        if upi_mode == "autofill":
+            qr_buf = make_qr_bytes(upi_url)
+            bot.send_photo(user_id, InputFile(qr_buf), caption=caption, reply_markup=markup)
+            return
+
+        if fallback_photo:
+            bot.send_photo(user_id, fallback_photo, caption=caption, reply_markup=markup)
+            return
+
+        bot.send_message(user_id, caption, reply_markup=markup)
+    except Exception as e:
+        print(f"[send_normal_upi_payment ERROR] {repr(e)}")
         bot.send_message(user_id, caption, reply_markup=markup)
 
 @bot.callback_query_handler(func=lambda call: True)
@@ -592,7 +601,7 @@ def handle_callbacks(call):
 
             bot.send_photo(
                 user_id,
-                io.BytesIO(qr_info["qr_bytes"]),
+                InputFile(io.BytesIO(qr_info["qr_bytes"])),
                 caption=(
                     f"{emoji} {prod['name']}\n\n"
                     f"💳 Cashfree Dynamic QR\n"
@@ -607,7 +616,7 @@ def handle_callbacks(call):
         try:
             send_normal_upi_payment(user_id, prod)
         except Exception as e:
-            print(f"[normal upi error] {e}")
+            print(f"[normal upi error] {repr(e)}")
             bot.send_message(user_id, "⚠️ পেমেন্ট QR তৈরি করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।")
 
     elif data.startswith("cf_check_"):
