@@ -31,9 +31,10 @@ CASHFREE_EXPIRY_HOURS = int(os.environ.get('CASHFREE_EXPIRY_HOURS', '120'))
 DEFAULT_UPI_ID = os.environ.get('UPI_ID', '7777x@axl')
 DEFAULT_PAYEE_NAME = os.environ.get('UPI_PAYEE_NAME', 'Digital Store')
 DEFAULT_AMOUNT = 98
+PENDING_COOLDOWN_SECONDS = 4 * 3600  # 4 hours
 
 DEFAULT_PAYMENT_MSG = (
-    "💳 UPI ID: <code>7777xxxx@axl</code>\n"
+    "💳 UPI ID: <code>777xxxx@axl</code>\n"
     "📲 Please scan the QR and pay, then click 'I have paid' ✅\n"
     "💰 Amount: ₹98\n"
     "♾ Lifetime Access | 🎬 10+ Min Full Video\n"
@@ -47,8 +48,8 @@ DEFAULT_CRYPTO_PAY_MSG = (
     "🆔 𝙱𝙸𝙽𝙰𝙽𝙲𝙴 𝙸𝙳 : <code>1210553636</code>\n\n"
     "🟡 𝚄𝚂𝙳𝚃 𝙱𝙴𝙿20 𝚆𝙰𝙻𝙻𝙴𝚃 𝙰𝙳𝙳𝚁𝙴𝚂𝚂:\n"
     "<code>0xeffA3c577872f4755CC817Ab784191d037c9522c</code>\n\n"
-    "💰𝙿𝚁𝙸𝙲𝙴: ($2)\n\n"
-    "💰𝙵𝚄𝙻𝙻 𝙿𝙰𝙲𝙺𝙰𝙶𝙴: ($3)\n\n"
+    "💰𝙿𝚁𝙸𝙲𝙴: ₹98  [$2]\n\n"
+    "💰𝙵𝚄𝙻𝙻 𝙿𝙰𝙲𝙺𝙰𝙶𝙴: ₹149 [$3]\n\n"
     "📌 𝙰𝙵𝚃𝙴𝚁 𝙲𝙾𝙼𝙿𝙻𝙴𝚃𝙴 𝙿𝙰𝚈𝙼𝙴𝙽𝚃 → 𝚃𝙰𝙿 “𝙸 𝙷𝙰𝚅𝙴 𝙿𝙰𝙸𝙳” → 𝚂𝙴𝙽𝙳 𝚈𝙾𝚄𝚁 𝙿𝙰𝚈𝙼𝙴𝙽𝚃 𝚂𝙲𝚁𝙴𝙴𝙽𝚂𝙷𝙾𝚃 ✅\n\n"
     "🔐 𝙾𝙽𝙲𝙴 𝚈𝙾𝚄𝚁 𝙿𝙰𝚈𝙼𝙴𝙽𝚃 𝙸𝚂 𝚅𝙴𝚁𝙸𝙵𝙸𝙴𝙳, 𝚈𝙾𝚄𝚁 𝙾𝚁𝙳𝙴𝚁 𝚆𝙸𝙻𝙻 𝙱𝙴 𝙳𝙴𝙻𝙸𝚅𝙴𝚁𝙴𝙳 𝙸𝙽𝚂𝚃𝙰𝙽𝚃𝙻𝚈\n\n"
     "🎁 𝙻𝙸𝙵𝙴𝚃𝙸𝙼𝙴 𝙰𝙲𝙲𝙴𝚂𝚂\n"
@@ -66,6 +67,7 @@ DB_STATE = {
     "welcome_msg": "👋 Hello, {name}!\n\nChoose a plan to get started:",
     "start_videos": [],
     "how_to_use_video": "",
+    "report_dm_link": "",  # Empty = normal bot report flow; e.g. @username or https://t.me/username
     "payment_mode": "normal",  # "normal" | "cashfree"
     "upi_mode": "autofill",      # "autofill" | "direct_qr"
     "upi_id": DEFAULT_UPI_ID,
@@ -79,7 +81,7 @@ DB_STATE = {
     "reject_msg": DEFAULT_REJECT_MSG,
     "products": [],
     "blocked_users": [],
-    "pending_verifications": [],
+    "pending_verifications": {},  # {str(user_id): unix_timestamp}
     "users": [],
     "buyers": [],
     "active_qr_orders": {},
@@ -103,7 +105,6 @@ def apply_paren_mono(raw_text: str) -> str:
     txt = (raw_text or "").strip()
     if not txt:
         return ""
-    # Preserve already-formatted <code>...</code> blocks while converting (...) into <code>...</code>
     parts = re.split(r"(<code>.*?</code>)", txt, flags=re.DOTALL)
     out = []
     for part in parts:
@@ -119,21 +120,64 @@ def apply_paren_mono(raw_text: str) -> str:
             out.append(converted)
     return "".join(out)
 
-def clear_pending_user(user_id: int):
-    with db_lock:
-        pending = DB_STATE.setdefault("pending_verifications", [])
-        if user_id in pending:
-            pending.remove(user_id)
+def normalize_dm_url(raw_val: str) -> str:
+    val = (raw_val or "").strip()
+    if not val or val.lower() in ("clear", "none", "off", "normal", "default"):
+        return ""
+    if val.startswith("http://") or val.startswith("https://") or val.startswith("tg://"):
+        return val
+    if val.startswith("@"):
+        return f"https://t.me/{val[1:]}"
+    if val.isdigit():
+        return f"tg://user?id={val}"
+    return f"https://t.me/{val}"
 
-def is_pending_user(user_id: int) -> bool:
+def _ensure_pending_dict():
+    pending = DB_STATE.get("pending_verifications")
+    if isinstance(pending, list):
+        now = time.time()
+        DB_STATE["pending_verifications"] = {str(uid): now for uid in pending}
+    elif not isinstance(pending, dict):
+        DB_STATE["pending_verifications"] = {}
+
+def get_pending_remaining(user_id: int) -> int:
+    """Returns remaining seconds of 4-hour verification lock, or 0 if expired/not pending."""
+    now = time.time()
+    key = str(user_id)
     with db_lock:
-        return user_id in DB_STATE.get("pending_verifications", [])
+        _ensure_pending_dict()
+        pending = DB_STATE["pending_verifications"]
+        ts = pending.get(key)
+        if ts is None:
+            return 0
+        elapsed = now - float(ts)
+        rem = int(PENDING_COOLDOWN_SECONDS - elapsed)
+        if rem <= 0:
+            pending.pop(key, None)
+            return 0
+        return rem
+
+def format_remaining_time(seconds: int) -> str:
+    seconds = max(0, int(seconds))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h} hours {m} min {s} sec"
+
+def build_pending_msg(rem_seconds: int) -> str:
+    return (
+        f"🚫 Your payment screenshot is already being verified. Please wait for admin approval.\n\n"
+        f"⏳ You can send a new screenshot in: {format_remaining_time(rem_seconds)}"
+    )
 
 def mark_pending_user(user_id: int):
     with db_lock:
-        pending = DB_STATE.setdefault("pending_verifications", [])
-        if user_id not in pending:
-            pending.append(user_id)
+        _ensure_pending_dict()
+        DB_STATE["pending_verifications"][str(user_id)] = time.time()
+
+def clear_pending_user(user_id: int):
+    with db_lock:
+        _ensure_pending_dict()
+        DB_STATE["pending_verifications"].pop(str(user_id), None)
 
 # --- TELEGRAM CHANNEL DATABASE LOGIC ---
 def load_db():
@@ -146,7 +190,8 @@ def load_db():
                 DB_STATE.update(loaded_data)
                 DB_STATE.setdefault("buyers", [])
                 DB_STATE.setdefault("blocked_users", [])
-                DB_STATE.setdefault("pending_verifications", [])
+                DB_STATE.setdefault("report_dm_link", "")
+                _ensure_pending_dict()
                 DB_STATE.setdefault("payment_mode", "normal")
                 DB_STATE.setdefault("upi_mode", "autofill")
                 DB_STATE.setdefault("upi_id", DEFAULT_UPI_ID)
@@ -312,8 +357,8 @@ def fulfill_order(order_id):
             "product": order["product_name"],
             "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
         })
-        if order["user_id"] in DB_STATE.get("pending_verifications", []):
-            DB_STATE["pending_verifications"].remove(order["user_id"])
+        _ensure_pending_dict()
+        DB_STATE["pending_verifications"].pop(str(order["user_id"]), None)
     save_db()
 
     try:
@@ -451,10 +496,13 @@ def start_command(message):
         btn_text = f"{prefix}{p['name']}{price_txt}"[:64]
         markup.row(InlineKeyboardButton(btn_text, callback_data=f"prod_{p['id']}"))
 
-    markup.row(
-        InlineKeyboardButton("🎬 How to use", callback_data="how_to_use"),
-        InlineKeyboardButton("📩 Report Issue", callback_data="report_issue")
+    report_url = DB_STATE.get("report_dm_link", "").strip()
+    report_btn = (
+        InlineKeyboardButton("📩 Report Issue", url=report_url)
+        if report_url
+        else InlineKeyboardButton("📩 Report Issue", callback_data="report_issue")
     )
+    markup.row(InlineKeyboardButton("🎬 How to use", callback_data="how_to_use"), report_btn)
 
     bot.send_message(user_id, welcome_text, reply_markup=markup)
 
@@ -479,6 +527,7 @@ def show_main_admin_menu(chat_id):
     upi_mode = DB_STATE.get("upi_mode", "autofill").upper()
     upi_id = html.escape(DB_STATE.get("upi_id", DEFAULT_UPI_ID))
     def_amt = DB_STATE.get("default_amount", DEFAULT_AMOUNT)
+    report_dm = DB_STATE.get("report_dm_link", "") or "Normal (In-Bot)"
 
     markup = InlineKeyboardMarkup()
     markup.row(InlineKeyboardButton(f"🔀 Payment Mode: {mode} (Switch)", callback_data="adm_toggle_pay_mode"))
@@ -490,6 +539,7 @@ def show_main_admin_menu(chat_id):
     markup.row(InlineKeyboardButton("🛍️ Manage Product Buttons", callback_data="adm_prod_menu"))
     markup.row(InlineKeyboardButton("📝 Edit Welcome Text", callback_data="adm_edit_welcome"))
     markup.row(InlineKeyboardButton("🎥 Set 'How To Use' Video", callback_data="adm_set_how_vid"))
+    markup.row(InlineKeyboardButton("📩 Set Report Issue DM", callback_data="adm_set_report_dm"))
     markup.row(InlineKeyboardButton("💳 Global Payment Config", callback_data="adm_pay_config_menu"))
     markup.row(InlineKeyboardButton("📣 Broadcast & Buyers Hub", callback_data="adm_bc_hub_menu"))
     markup.row(InlineKeyboardButton("👑 Special Broadcast to Buyers", callback_data="adm_buyers_bc_menu"))
@@ -504,6 +554,7 @@ def show_main_admin_menu(chat_id):
         f"• UPI QR Type: {upi_mode}\n"
         f"• UPI ID: <code>{upi_id}</code>\n"
         f"• Default Amount: ₹{def_amt:g}\n"
+        f"• Report Issue DM: {html.escape(report_dm)}\n"
         f"• Cashfree QR Expiry: {CASHFREE_EXPIRY_HOURS}h (1m pre-alert ON)"
     )
     update_admin_panel(chat_id, text, markup)
@@ -727,8 +778,9 @@ def handle_callbacks(call):
         bot.send_message(user_id, f"{prod_title}{crypto_text}", reply_markup=markup, parse_mode="HTML")
 
     elif data.startswith("paid_"):
-        if is_pending_user(user_id):
-            bot.send_message(user_id, "🚫 Your payment screenshot is already being verified. Please wait for admin approval.")
+        rem = get_pending_remaining(user_id)
+        if rem > 0:
+            bot.send_message(user_id, build_pending_msg(rem))
             return
         parts = data.split("_")
         prod_id = parts[1] if len(parts) > 1 else ""
@@ -762,6 +814,22 @@ def handle_callbacks(call):
         elif data == "adm_set_default_amt":
             user_states[ADMIN_ID] = "ADM_SET_DEFAULT_AMT"
             update_admin_panel(ADMIN_ID, f"💵 Current Default Amount: ₹{DB_STATE.get('default_amount', DEFAULT_AMOUNT):g}\n\nSend new default amount:", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data="adm_back_panel")))
+        elif data == "adm_set_report_dm":
+            user_states[ADMIN_ID] = "ADM_SET_REPORT_DM"
+            cur_dm = DB_STATE.get("report_dm_link", "") or "Normal (In-Bot)"
+            markup = InlineKeyboardMarkup()
+            if DB_STATE.get("report_dm_link"):
+                markup.row(InlineKeyboardButton("🔄 Reset to Normal (In-Bot)", callback_data="adm_clear_report_dm"))
+            markup.row(InlineKeyboardButton("🔙 Back", callback_data="adm_back_panel"))
+            update_admin_panel(
+                ADMIN_ID,
+                f"📩 <b>Report Issue DM Setting</b>\n\nCurrent: {html.escape(cur_dm)}\n\nSend your <code>@username</code>, Telegram ID, or link (or send <code>clear</code> to keep normal in-bot report):",
+                markup,
+            )
+        elif data == "adm_clear_report_dm":
+            DB_STATE["report_dm_link"] = ""
+            save_db()
+            show_main_admin_menu(ADMIN_ID)
         elif data == "adm_start_vids_menu":
             show_start_vids_menu(ADMIN_ID)
         elif data == "adm_add_start_vid":
@@ -1072,6 +1140,11 @@ def handle_all_inputs(message):
                 pass
             show_main_admin_menu(ADMIN_ID)
             return
+        elif state == "ADM_SET_REPORT_DM" and message.text:
+            DB_STATE["report_dm_link"] = normalize_dm_url(message.text)
+            save_db()
+            show_main_admin_menu(ADMIN_ID)
+            return
         elif state == "ADM_ADD_START_VID_MULTIPLE" and message.content_type == "video":
             DB_STATE.setdefault("start_videos", []).append(message.video.file_id)
             save_db()
@@ -1250,6 +1323,7 @@ def handle_all_inputs(message):
                 if isinstance(restored, dict):
                     with db_lock:
                         DB_STATE.update(restored)
+                        _ensure_pending_dict()
                     save_db()
             except Exception as e:
                 print(f"[Restore error] {e}")
@@ -1264,9 +1338,10 @@ def handle_all_inputs(message):
         return
 
     if state.startswith("WAITING_SCREENSHOT_") and message.content_type == 'photo':
-        if is_pending_user(user_id):
+        rem = get_pending_remaining(user_id)
+        if rem > 0:
             user_states.pop(user_id, None)
-            bot.send_message(user_id, "🚫 Your payment screenshot is already being verified. Please wait for admin approval.")
+            bot.send_message(user_id, build_pending_msg(rem))
             return
         parts = state.split("_")
         prod_id = parts[2] if len(parts) > 2 else ""
@@ -1302,8 +1377,10 @@ def handle_all_inputs(message):
         )
         bot.send_photo(ADMIN_ID, photo_id, caption=caption, reply_markup=adm_markup)
 
-    elif message.content_type == 'photo' and is_pending_user(user_id):
-        bot.send_message(user_id, "🚫 Your payment screenshot is already being verified. Please wait for admin approval.")
+    elif message.content_type == 'photo':
+        rem = get_pending_remaining(user_id)
+        if rem > 0:
+            bot.send_message(user_id, build_pending_msg(rem))
 
 @app.route("/webhook/cashfree", methods=["POST"])
 def cashfree_webhook():
