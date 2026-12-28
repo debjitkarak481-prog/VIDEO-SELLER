@@ -55,6 +55,9 @@ DEFAULT_CRYPTO_PAY_MSG = (
     "🚫 𝙽𝙾 𝙴𝚇𝚃𝚁𝙰 𝙲𝙷𝙰𝚁𝙶𝙴𝚂"
 )
 
+DEFAULT_WAITING_MSG = "⏳𝗖𝗵𝗲𝗰𝗸𝗶𝗻𝗴 𝘆𝗼𝘂𝗿 𝗽𝗮𝘆𝗺𝗲𝗻𝘁....   𝗣𝗹𝗲𝗮𝘀𝗲 𝘄𝗮𝗶𝘁 5-𝟭𝟬 𝗺𝗶𝗻."
+DEFAULT_REJECT_MSG = "❌ 𝗣𝗮𝘆𝗺𝗲𝗻𝘁 𝗻𝗼𝘁 𝗿𝗲𝗰𝗶𝘃𝗲. 𝗣𝗹𝗲𝗮𝘀𝗲 𝘁𝗿𝘆 𝗮𝗴𝗮𝗶𝗻..."
+
 bot = telebot.TeleBot(TOKEN)
 app = Flask(__name__)
 
@@ -72,7 +75,8 @@ DB_STATE = {
     "payment_photo": "",
     "payment_msg": DEFAULT_PAYMENT_MSG,
     "crypto_pay_msg": DEFAULT_CRYPTO_PAY_MSG,
-    "reject_msg": "❌ Payment not received. Please try again...",
+    "waiting_msg": DEFAULT_WAITING_MSG,
+    "reject_msg": DEFAULT_REJECT_MSG,
     "products": [],
     "blocked_users": [],
     "pending_verifications": [],
@@ -95,13 +99,25 @@ db_lock = threading.Lock()
 polling_started = False
 polling_lock = threading.Lock()
 
-def format_admin_pay_text(raw_text: str) -> str:
+def apply_paren_mono(raw_text: str) -> str:
     txt = (raw_text or "").strip()
-    m = re.fullmatch(r"\((.+)\)", txt, flags=re.DOTALL)
-    if m:
-        inner = html.escape(m.group(1).strip())
-        return f"<code>{inner}</code>"
-    return txt
+    if not txt:
+        return ""
+    # Preserve already-formatted <code>...</code> blocks while converting (...) into <code>...</code>
+    parts = re.split(r"(<code>.*?</code>)", txt, flags=re.DOTALL)
+    out = []
+    for part in parts:
+        if part.startswith("<code>") and part.endswith("</code>"):
+            out.append(part)
+        else:
+            converted = re.sub(
+                r"\(([^()]+?)\)",
+                lambda m: f"<code>{html.escape(m.group(1).strip())}</code>",
+                part,
+                flags=re.DOTALL,
+            )
+            out.append(converted)
+    return "".join(out)
 
 def clear_pending_user(user_id: int):
     with db_lock:
@@ -137,8 +153,14 @@ def load_db():
                 DB_STATE.setdefault("upi_payee_name", DEFAULT_PAYEE_NAME)
                 DB_STATE.setdefault("default_amount", DEFAULT_AMOUNT)
                 DB_STATE.setdefault("direct_qr_photo", "")
-                DB_STATE.setdefault("payment_msg", DEFAULT_PAYMENT_MSG)
-                DB_STATE.setdefault("crypto_pay_msg", DEFAULT_CRYPTO_PAY_MSG)
+                if not DB_STATE.get("payment_msg"):
+                    DB_STATE["payment_msg"] = DEFAULT_PAYMENT_MSG
+                if not DB_STATE.get("crypto_pay_msg"):
+                    DB_STATE["crypto_pay_msg"] = DEFAULT_CRYPTO_PAY_MSG
+                if not DB_STATE.get("waiting_msg"):
+                    DB_STATE["waiting_msg"] = DEFAULT_WAITING_MSG
+                if not DB_STATE.get("reject_msg"):
+                    DB_STATE["reject_msg"] = DEFAULT_REJECT_MSG
                 DB_STATE.setdefault("active_qr_orders", {})
                 DB_STATE.setdefault("auto_bc", {
                     "status": False, "interval_seconds": 3600,
@@ -365,7 +387,7 @@ def auto_broadcast_worker():
                     save_db()
                     m_type = bc.get("message_type")
                     f_id = bc.get("file_id")
-                    txt = bc.get("text", "")
+                    txt = apply_paren_mono(bc.get("text", ""))
                     for u_id in list(DB_STATE.get("users", [])):
                         if u_id in DB_STATE.get("blocked_users", []):
                             continue
@@ -537,6 +559,7 @@ def show_pay_config_menu(chat_id):
     markup.row(InlineKeyboardButton("🖼️ Set Fallback Payment Photo", callback_data="adm_set_pay_photo"))
     markup.row(InlineKeyboardButton("📝 Edit Payment Message", callback_data="adm_set_pay_msg"))
     markup.row(InlineKeyboardButton("💎 Edit Crypto Payment Message", callback_data="adm_set_crypto_msg"))
+    markup.row(InlineKeyboardButton("⏳ Edit Waiting Message", callback_data="adm_set_waiting_msg"))
     markup.row(InlineKeyboardButton("❌ Edit Reject Message", callback_data="adm_set_reject_msg"))
     markup.row(InlineKeyboardButton("🔙 Back to Main Menu", callback_data="adm_back_panel"))
     update_admin_panel(chat_id, "💳 <b>Global Payment Config</b>\nTip: Wrap text in <code>(...)</code> for mono copy format.", markup)
@@ -555,7 +578,7 @@ def handle_autobc_direct_click(call):
 def send_normal_upi_payment(user_id, prod):
     amount = get_product_amount(prod)
     upi_url = build_upi_autofill_url(amount, f"{prod['name']} #{prod['id']}")
-    pay_msg = prod.get("pay_msg") or DB_STATE.get("payment_msg", DEFAULT_PAYMENT_MSG)
+    pay_msg = apply_paren_mono(prod.get("pay_msg") or DB_STATE.get("payment_msg", DEFAULT_PAYMENT_MSG))
     upi_mode = DB_STATE.get("upi_mode", "autofill")
     direct_qr = DB_STATE.get("direct_qr_photo", "")
     fallback_photo = DB_STATE.get("payment_photo", "")
@@ -697,7 +720,7 @@ def handle_callbacks(call):
         prod_id = data[len("crypto_"):]
         prod = next((p for p in DB_STATE.get("products", []) if str(p.get("id")) == str(prod_id)), None)
         prod_title = f"📌 <b>Product:</b> {html.escape(prod['name'])}\n\n" if prod else ""
-        crypto_text = (prod.get("crypto_msg") if prod else "") or DB_STATE.get("crypto_pay_msg", DEFAULT_CRYPTO_PAY_MSG)
+        crypto_text = apply_paren_mono((prod.get("crypto_msg") if prod else "") or DB_STATE.get("crypto_pay_msg", DEFAULT_CRYPTO_PAY_MSG))
         markup = InlineKeyboardMarkup()
         markup.row(InlineKeyboardButton("✅ I have paid", callback_data=f"paid_{prod_id}_binance"))
         markup.row(InlineKeyboardButton("🔙 Back", callback_data="back_home"))
@@ -795,6 +818,9 @@ def handle_callbacks(call):
         elif data == "adm_set_crypto_msg":
             user_states[ADMIN_ID] = "ADM_SET_CRYPTO_MSG"
             update_admin_panel(ADMIN_ID, "💎 Send global crypto payment message (wrap in <code>(...)</code> for mono copy):", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data="adm_pay_config_menu")))
+        elif data == "adm_set_waiting_msg":
+            user_states[ADMIN_ID] = "ADM_SET_WAITING_MSG"
+            update_admin_panel(ADMIN_ID, "⏳ Send waiting verification message text:", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data="adm_pay_config_menu")))
         elif data == "adm_set_reject_msg":
             user_states[ADMIN_ID] = "ADM_SET_REJECT_MSG"
             update_admin_panel(ADMIN_ID, "❌ Send reject message text:", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data="adm_pay_config_menu")))
@@ -994,23 +1020,23 @@ def handle_callbacks(call):
                 bot.send_message(buyer_id, f"✅ Payment Approved!\n\nLink:\n🔗 {link}")
             except Exception:
                 pass
-            bot.edit_message_caption(f"✅ Confirmed for {buyer_id}", ADMIN_ID, msg_id)
+            bot.edit_message_caption(f"{call.message.caption or ''}\n\n✅ Confirmed for {buyer_id}", ADMIN_ID, msg_id)
         elif data.startswith("adm_reject_"):
             buyer_id = int(data.split("_", 2)[2])
             clear_pending_user(buyer_id)
             save_db()
             try:
-                bot.send_message(buyer_id, DB_STATE.get("reject_msg", "❌ Payment rejected."))
+                bot.send_message(buyer_id, DB_STATE.get("reject_msg", DEFAULT_REJECT_MSG))
             except Exception:
                 pass
-            bot.edit_message_caption(f"❌ Rejected {buyer_id}", ADMIN_ID, msg_id)
+            bot.edit_message_caption(f"{call.message.caption or ''}\n\n❌ Rejected {buyer_id}", ADMIN_ID, msg_id)
         elif data.startswith("adm_block_"):
             buyer_id = int(data.split("_", 2)[2])
             clear_pending_user(buyer_id)
             if buyer_id not in DB_STATE["blocked_users"]:
                 DB_STATE["blocked_users"].append(buyer_id)
             save_db()
-            bot.edit_message_caption(f"🚫 Blocked {buyer_id}", ADMIN_ID, msg_id)
+            bot.edit_message_caption(f"{call.message.caption or ''}\n\n🚫 Blocked {buyer_id}", ADMIN_ID, msg_id)
 
 @bot.message_handler(content_types=['photo', 'video', 'text', 'document'])
 def handle_all_inputs(message):
@@ -1081,17 +1107,22 @@ def handle_all_inputs(message):
             show_pay_config_menu(ADMIN_ID)
             return
         elif state == "ADM_SET_PAY_MSG" and message.text:
-            DB_STATE["payment_msg"] = format_admin_pay_text(message.text)
+            DB_STATE["payment_msg"] = apply_paren_mono(message.text)
             save_db()
             show_pay_config_menu(ADMIN_ID)
             return
         elif state == "ADM_SET_CRYPTO_MSG" and message.text:
-            DB_STATE["crypto_pay_msg"] = format_admin_pay_text(message.text)
+            DB_STATE["crypto_pay_msg"] = apply_paren_mono(message.text)
+            save_db()
+            show_pay_config_menu(ADMIN_ID)
+            return
+        elif state == "ADM_SET_WAITING_MSG" and message.text:
+            DB_STATE["waiting_msg"] = message.text.strip()
             save_db()
             show_pay_config_menu(ADMIN_ID)
             return
         elif state == "ADM_SET_REJECT_MSG" and message.text:
-            DB_STATE["reject_msg"] = message.text
+            DB_STATE["reject_msg"] = message.text.strip()
             save_db()
             show_pay_config_menu(ADMIN_ID)
             return
@@ -1155,7 +1186,7 @@ def handle_all_inputs(message):
             p_id = state[len("EDIT_P_PAYM_"):]
             prod = next((p for p in DB_STATE["products"] if str(p.get("id")) == str(p_id)), None)
             if prod:
-                prod["pay_msg"] = format_admin_pay_text(message.text)
+                prod["pay_msg"] = apply_paren_mono(message.text)
                 save_db()
             show_main_admin_menu(ADMIN_ID)
             return
@@ -1163,7 +1194,7 @@ def handle_all_inputs(message):
             p_id = state[len("EDIT_P_CRYPTOM_"):]
             prod = next((p for p in DB_STATE["products"] if str(p.get("id")) == str(p_id)), None)
             if prod:
-                prod["crypto_msg"] = format_admin_pay_text(message.text)
+                prod["crypto_msg"] = apply_paren_mono(message.text)
                 save_db()
             show_main_admin_menu(ADMIN_ID)
             return
@@ -1182,7 +1213,7 @@ def handle_all_inputs(message):
             user_states.pop(ADMIN_ID, None)
             m_type = message.content_type
             f_id = message.photo[-1].file_id if m_type == "photo" else (message.video.file_id if m_type == "video" else (message.document.file_id if m_type == "document" else None))
-            txt = format_admin_pay_text(message.caption or message.text or "")
+            txt = apply_paren_mono(message.caption or message.text or "")
             targets = list(DB_STATE.get("users", [])) if state == "ADM_CUSTOM_BC" else list({b["user_id"] for b in DB_STATE.get("buyers", [])})
             sent, failed = broadcast_to_targets(targets, m_type, f_id, txt)
             update_admin_panel(ADMIN_ID, f"✅ Broadcast done.\n• Sent: {sent}\n• Failed: {failed}", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data="adm_bc_hub_menu")))
@@ -1192,7 +1223,7 @@ def handle_all_inputs(message):
             f_id = message.photo[-1].file_id if m_type == "photo" else (message.video.file_id if m_type == "video" else (message.document.file_id if m_type == "document" else None))
             DB_STATE["auto_bc"]["message_type"] = m_type
             DB_STATE["auto_bc"]["file_id"] = f_id
-            DB_STATE["auto_bc"]["text"] = format_admin_pay_text(message.caption or message.text or "")
+            DB_STATE["auto_bc"]["text"] = apply_paren_mono(message.caption or message.text or "")
             save_db()
             user_states.pop(ADMIN_ID, None)
             show_autobc_menu(ADMIN_ID)
@@ -1239,10 +1270,13 @@ def handle_all_inputs(message):
             return
         parts = state.split("_")
         prod_id = parts[2] if len(parts) > 2 else ""
+        pay_type = parts[3] if len(parts) > 3 else "upi"
         user_states.pop(user_id, None)
         mark_pending_user(user_id)
         save_db()
-        bot.send_message(user_id, "⏳ Checking your payment screenshot...")
+
+        bot.send_message(user_id, DB_STATE.get("waiting_msg", DEFAULT_WAITING_MSG))
+
         photo_id = message.photo[-1].file_id
         adm_markup = InlineKeyboardMarkup()
         adm_markup.row(
@@ -1250,7 +1284,23 @@ def handle_all_inputs(message):
             InlineKeyboardButton("REJECT ❌", callback_data=f"adm_reject_{user_id}"),
             InlineKeyboardButton("BLOCK 🚫", callback_data=f"adm_block_{user_id}")
         )
-        bot.send_photo(ADMIN_ID, photo_id, caption=f"📸 Screenshot from {user_id} for product {prod_id}", reply_markup=adm_markup)
+
+        prod = next((p for p in DB_STATE.get("products", []) if str(p.get("id")) == str(prod_id)), None)
+        prod_name = prod["name"] if prod else "Unknown Product"
+        username = message.from_user.username
+        user_tag = f"@{username}" if username else "No Username"
+        user_name = message.from_user.first_name or "User"
+        method_line = "💛 Payment Method: Binance / Crypto" if pay_type == "binance" else "💳 Payment Method: UPI / QR Code"
+
+        caption = (
+            f"📸 New Payment Screenshot!\n\n"
+            f"{method_line}\n"
+            f"🛍️ Product: {prod_name}\n"
+            f"👤 User: {user_tag}\n"
+            f"📛 Name: {user_name}\n"
+            f"🆔 ID: {user_id}"
+        )
+        bot.send_photo(ADMIN_ID, photo_id, caption=caption, reply_markup=adm_markup)
 
     elif message.content_type == 'photo' and is_pending_user(user_id):
         bot.send_message(user_id, "🚫 Your payment screenshot is already being verified. Please wait for admin approval.")
