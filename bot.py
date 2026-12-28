@@ -6,6 +6,8 @@ import threading
 import time
 import uuid
 import datetime
+import html
+import re
 from urllib.parse import urlencode
 import qrcode
 import requests
@@ -30,6 +32,29 @@ DEFAULT_UPI_ID = os.environ.get('UPI_ID', '7777x@axl')
 DEFAULT_PAYEE_NAME = os.environ.get('UPI_PAYEE_NAME', 'Digital Store')
 DEFAULT_AMOUNT = 98
 
+DEFAULT_PAYMENT_MSG = (
+    "💳 UPI ID: <code>7777xxxx@axl</code>\n"
+    "📲 Please scan the QR and pay, then click 'I have paid' ✅\n"
+    "💰 Amount: ₹98\n"
+    "♾ Lifetime Access | 🎬 10+ Min Full Video\n"
+    "⚡ Instant Delivery After Payment\n"
+    "🚫 No Extra Charges\n"
+    "💯 No Fake / Dead Links"
+)
+
+DEFAULT_CRYPTO_PAY_MSG = (
+    "!!𝙿𝙰𝚈𝙼𝙴𝙽𝚃 𝙳𝙴𝚃𝙰𝙸𝙻𝚂!!\n\n"
+    "🆔 𝙱𝙸𝙽𝙰𝙽𝙲𝙴 𝙸𝙳 : <code>1210553636</code>\n\n"
+    "🟡 𝚄𝚂𝙳𝚃 𝙱𝙴𝙿20 𝚆𝙰𝙻𝙻𝙴𝚃 𝙰𝙳𝙳𝚁𝙴𝚂𝚂:\n"
+    "<code>0xeffA3c577872f4755CC817Ab784191d037c9522c</code>\n\n"
+    "💰𝙿𝚁𝙸𝙲𝙴: ($2)\n\n"
+    "💰𝙵𝚄𝙻𝙻 𝙿𝙰𝙲𝙺𝙰𝙶𝙴: ($3)\n\n"
+    "📌 𝙰𝙵𝚃𝙴𝚁 𝙲𝙾𝙼𝙿𝙻𝙴𝚃𝙴 𝙿𝙰𝚈𝙼𝙴𝙽𝚃 → 𝚃𝙰𝙿 “𝙸 𝙷𝙰𝚅𝙴 𝙿𝙰𝙸𝙳” → 𝚂𝙴𝙽𝙳 𝚈𝙾𝚄𝚁 𝙿𝙰𝚈𝙼𝙴𝙽𝚃 𝚂𝙲𝚁𝙴𝙴𝙽𝚂𝙷𝙾𝚃 ✅\n\n"
+    "🔐 𝙾𝙽𝙲𝙴 𝚈𝙾𝚄𝚁 𝙿𝙰𝚈𝙼𝙴𝙽𝚃 𝙸𝚂 𝚅𝙴𝚁𝙸𝙵𝙸𝙴𝙳, 𝚈𝙾𝚄𝚁 𝙾𝚁𝙳𝙴𝚁 𝚆𝙸𝙻𝙻 𝙱𝙴 𝙳𝙴𝙻𝙸𝚅𝙴𝚁𝙴𝙳 𝙸𝙽𝚂𝚃𝙰𝙽𝚃𝙻𝚈\n\n"
+    "🎁 𝙻𝙸𝙵𝙴𝚃𝙸𝙼𝙴 𝙰𝙲𝙲𝙴𝚂𝚂\n"
+    "🚫 𝙽𝙾 𝙴𝚇𝚃𝚁𝙰 𝙲𝙷𝙰𝚁𝙶𝙴𝚂"
+)
+
 bot = telebot.TeleBot(TOKEN)
 app = Flask(__name__)
 
@@ -45,11 +70,12 @@ DB_STATE = {
     "default_amount": DEFAULT_AMOUNT,
     "direct_qr_photo": "",
     "payment_photo": "",
-    "payment_msg": "💳 Payment Instructions\n\nPlease scan the QR and pay, then click 'I have paid'.",
-    "crypto_pay_msg": "💎 Premium Crypto Payment\n\n📸 After completing the payment, send ONLY the payment screenshot in this chat.",
+    "payment_msg": DEFAULT_PAYMENT_MSG,
+    "crypto_pay_msg": DEFAULT_CRYPTO_PAY_MSG,
     "reject_msg": "❌ Payment not received. Please try again...",
     "products": [],
     "blocked_users": [],
+    "pending_verifications": [],
     "users": [],
     "buyers": [],
     "active_qr_orders": {},
@@ -69,6 +95,30 @@ db_lock = threading.Lock()
 polling_started = False
 polling_lock = threading.Lock()
 
+def format_admin_pay_text(raw_text: str) -> str:
+    txt = (raw_text or "").strip()
+    m = re.fullmatch(r"\((.+)\)", txt, flags=re.DOTALL)
+    if m:
+        inner = html.escape(m.group(1).strip())
+        return f"<code>{inner}</code>"
+    return txt
+
+def clear_pending_user(user_id: int):
+    with db_lock:
+        pending = DB_STATE.setdefault("pending_verifications", [])
+        if user_id in pending:
+            pending.remove(user_id)
+
+def is_pending_user(user_id: int) -> bool:
+    with db_lock:
+        return user_id in DB_STATE.get("pending_verifications", [])
+
+def mark_pending_user(user_id: int):
+    with db_lock:
+        pending = DB_STATE.setdefault("pending_verifications", [])
+        if user_id not in pending:
+            pending.append(user_id)
+
 # --- TELEGRAM CHANNEL DATABASE LOGIC ---
 def load_db():
     global DB_STATE
@@ -79,12 +129,16 @@ def load_db():
             with db_lock:
                 DB_STATE.update(loaded_data)
                 DB_STATE.setdefault("buyers", [])
+                DB_STATE.setdefault("blocked_users", [])
+                DB_STATE.setdefault("pending_verifications", [])
                 DB_STATE.setdefault("payment_mode", "normal")
                 DB_STATE.setdefault("upi_mode", "autofill")
                 DB_STATE.setdefault("upi_id", DEFAULT_UPI_ID)
                 DB_STATE.setdefault("upi_payee_name", DEFAULT_PAYEE_NAME)
                 DB_STATE.setdefault("default_amount", DEFAULT_AMOUNT)
                 DB_STATE.setdefault("direct_qr_photo", "")
+                DB_STATE.setdefault("payment_msg", DEFAULT_PAYMENT_MSG)
+                DB_STATE.setdefault("crypto_pay_msg", DEFAULT_CRYPTO_PAY_MSG)
                 DB_STATE.setdefault("active_qr_orders", {})
                 DB_STATE.setdefault("auto_bc", {
                     "status": False, "interval_seconds": 3600,
@@ -113,23 +167,7 @@ def save_db():
 
 load_db()
 
-# --- PRODUCT EMOJI & UPI HELPERS ---
-def get_product_emoji(name: str) -> str:
-    n = (name or "").lower()
-    if any(k in n for k in ("vip", "pro", "premium", "gold")):
-        return "👑"
-    if any(k in n for k in ("video", "reel", "clip", "movie", "pack")):
-        return "🎬"
-    if any(k in n for k in ("combo", "bundle", "all", "mega")):
-        return "🔥"
-    if any(k in n for k in ("bot", "script", "code", "tool")):
-        return "⚡"
-    if any(k in n for k in ("course", "class", "notes", "pdf")):
-        return "📚"
-    if any(k in n for k in ("gift", "box", "mystery")):
-        return "🎁"
-    return "🛍️"
-
+# --- PRODUCT & UPI HELPERS ---
 def get_product_amount(prod: dict) -> float:
     val = prod.get("price")
     if val is None or val == "":
@@ -252,6 +290,8 @@ def fulfill_order(order_id):
             "product": order["product_name"],
             "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
         })
+        if order["user_id"] in DB_STATE.get("pending_verifications", []):
+            DB_STATE["pending_verifications"].remove(order["user_id"])
     save_db()
 
     try:
@@ -331,13 +371,13 @@ def auto_broadcast_worker():
                             continue
                         try:
                             if m_type == "text" or not m_type:
-                                bot.send_message(u_id, txt)
+                                bot.send_message(u_id, txt, parse_mode="HTML")
                             elif m_type == "photo":
-                                bot.send_photo(u_id, f_id, caption=txt)
+                                bot.send_photo(u_id, f_id, caption=txt, parse_mode="HTML")
                             elif m_type == "video":
-                                bot.send_video(u_id, f_id, caption=txt)
+                                bot.send_video(u_id, f_id, caption=txt, parse_mode="HTML")
                             elif m_type == "document":
-                                bot.send_document(u_id, f_id, caption=txt)
+                                bot.send_document(u_id, f_id, caption=txt, parse_mode="HTML")
                         except Exception:
                             pass
         except Exception:
@@ -350,13 +390,13 @@ def broadcast_to_targets(targets, msg_type, file_id, text):
             continue
         try:
             if msg_type == "text" or not msg_type:
-                bot.send_message(u_id, text)
+                bot.send_message(u_id, text, parse_mode="HTML")
             elif msg_type == "photo":
-                bot.send_photo(u_id, file_id, caption=text)
+                bot.send_photo(u_id, file_id, caption=text, parse_mode="HTML")
             elif msg_type == "video":
-                bot.send_video(u_id, file_id, caption=text)
+                bot.send_video(u_id, file_id, caption=text, parse_mode="HTML")
             elif msg_type == "document":
-                bot.send_document(u_id, file_id, caption=text)
+                bot.send_document(u_id, file_id, caption=text, parse_mode="HTML")
             sent += 1
         except Exception:
             failed += 1
@@ -384,9 +424,9 @@ def start_command(message):
 
     products = sorted(DB_STATE.get("products", []), key=lambda x: x.get("position", 999))
     for p in products:
-        emoji = p.get("emoji") or get_product_emoji(p.get("name", ""))
         price_txt = f" • ₹{get_product_amount(p):g}"
-        btn_text = f"{emoji} {p['name']}{price_txt}"[:64]
+        prefix = f"{p['emoji']} " if p.get("emoji") else ""
+        btn_text = f"{prefix}{p['name']}{price_txt}"[:64]
         markup.row(InlineKeyboardButton(btn_text, callback_data=f"prod_{p['id']}"))
 
     markup.row(
@@ -401,11 +441,11 @@ def update_admin_panel(chat_id, text, markup):
         msg_id = admin_panel_msgs.get(chat_id)
         if msg_id:
             try:
-                bot.edit_message_text(text, chat_id, msg_id, reply_markup=markup)
+                bot.edit_message_text(text, chat_id, msg_id, reply_markup=markup, parse_mode="HTML")
                 return
             except Exception:
                 pass
-        msg = bot.send_message(chat_id, text, reply_markup=markup)
+        msg = bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML")
         admin_panel_msgs[chat_id] = msg.message_id
     except Exception as e:
         print(f"Admin panel error: {e}")
@@ -415,7 +455,7 @@ def show_main_admin_menu(chat_id):
     user_states.pop(chat_id, None)
     mode = DB_STATE.get("payment_mode", "normal").upper()
     upi_mode = DB_STATE.get("upi_mode", "autofill").upper()
-    upi_id = DB_STATE.get("upi_id", DEFAULT_UPI_ID)
+    upi_id = html.escape(DB_STATE.get("upi_id", DEFAULT_UPI_ID))
     def_amt = DB_STATE.get("default_amount", DEFAULT_AMOUNT)
 
     markup = InlineKeyboardMarkup()
@@ -437,10 +477,10 @@ def show_main_admin_menu(chat_id):
         markup.row(InlineKeyboardButton(f"🔓 Unblock Users ({blocked_count})", callback_data="adm_unblock_menu"))
 
     text = (
-        f"👑 Admin Control Panel\n\n"
+        f"👑 <b>Admin Control Panel</b>\n\n"
         f"• Payment Mode: {mode}\n"
         f"• UPI QR Type: {upi_mode}\n"
-        f"• UPI ID: {upi_id}\n"
+        f"• UPI ID: <code>{upi_id}</code>\n"
         f"• Default Amount: ₹{def_amt:g}\n"
         f"• Cashfree QR Expiry: {CASHFREE_EXPIRY_HOURS}h (1m pre-alert ON)"
     )
@@ -455,7 +495,7 @@ def show_bc_hub_menu(chat_id):
     markup.row(InlineKeyboardButton(f"📦 View Buyers List ({buyers_cnt})", callback_data="adm_view_buyers_list"))
     markup.row(InlineKeyboardButton("💾 Backup & Restore Settings", callback_data="adm_backup_menu"))
     markup.row(InlineKeyboardButton("🔙 Back to Main Menu", callback_data="adm_back_panel"))
-    update_admin_panel(chat_id, "📣 Broadcast & Buyers Hub\n\nSelect an option below:", markup)
+    update_admin_panel(chat_id, "📣 <b>Broadcast & Buyers Hub</b>\n\nSelect an option below:", markup)
 
 def show_start_vids_menu(chat_id):
     vids = DB_STATE.get("start_videos", [])
@@ -463,7 +503,7 @@ def show_start_vids_menu(chat_id):
     markup.row(InlineKeyboardButton("➕ Add Start Videos", callback_data="adm_add_start_vid"))
     markup.row(InlineKeyboardButton("⚙️ Manage / Delete Videos", callback_data="adm_del_start_vid_list"))
     markup.row(InlineKeyboardButton("🔙 Back to Main Menu", callback_data="adm_back_panel"))
-    update_admin_panel(chat_id, f"🎞️ Start Videos Management\n\nTotal Saved Videos: {len(vids)}", markup)
+    update_admin_panel(chat_id, f"🎞️ <b>Start Videos Management</b>\n\nTotal Saved Videos: {len(vids)}", markup)
 
 def show_prod_menu(chat_id):
     markup = InlineKeyboardMarkup()
@@ -474,7 +514,7 @@ def show_prod_menu(chat_id):
     markup.row(InlineKeyboardButton("⚙️ Manage Videos", callback_data="adm_prod_del_vid_list"))
     markup.row(InlineKeyboardButton("🗑️ Delete Button", callback_data="adm_del_prod_list"))
     markup.row(InlineKeyboardButton("🔙 Back to Main Menu", callback_data="adm_back_panel"))
-    update_admin_panel(chat_id, "🛍️ Product Button Management", markup)
+    update_admin_panel(chat_id, "🛍️ <b>Product Button Management</b>", markup)
 
 def show_autobc_menu(chat_id):
     bc = DB_STATE.get("auto_bc", {})
@@ -487,7 +527,7 @@ def show_autobc_menu(chat_id):
     markup.row(InlineKeyboardButton("⏱️ Set Preset Time", callback_data="adm_autobc_set_time"))
     markup.row(InlineKeyboardButton("✍️ Set Custom Timer (Seconds)", callback_data="adm_autobc_custom_time"))
     markup.row(InlineKeyboardButton("🔙 Back to Broadcast Hub", callback_data="adm_bc_hub_menu"))
-    text = f"⏱️ Auto Timed Broadcast Settings\n\n• Status: {status_str}\n• Interval: {interval_sec} secs"
+    text = f"⏱️ <b>Auto Timed Broadcast Settings</b>\n\n• Status: {status_str}\n• Interval: {interval_sec} secs"
     update_admin_panel(chat_id, text, markup)
 
 def show_pay_config_menu(chat_id):
@@ -499,7 +539,7 @@ def show_pay_config_menu(chat_id):
     markup.row(InlineKeyboardButton("💎 Edit Crypto Payment Message", callback_data="adm_set_crypto_msg"))
     markup.row(InlineKeyboardButton("❌ Edit Reject Message", callback_data="adm_set_reject_msg"))
     markup.row(InlineKeyboardButton("🔙 Back to Main Menu", callback_data="adm_back_panel"))
-    update_admin_panel(chat_id, "💳 Global Payment Config", markup)
+    update_admin_panel(chat_id, "💳 <b>Global Payment Config</b>\nTip: Wrap text in <code>(...)</code> for mono copy format.", markup)
 
 @bot.callback_query_handler(func=lambda call: call.data == "adm_autobc_menu")
 def handle_autobc_direct_click(call):
@@ -514,41 +554,34 @@ def handle_autobc_direct_click(call):
 
 def send_normal_upi_payment(user_id, prod):
     amount = get_product_amount(prod)
-    upi_id = (DB_STATE.get("upi_id") or DEFAULT_UPI_ID).strip()
     upi_url = build_upi_autofill_url(amount, f"{prod['name']} #{prod['id']}")
-    pay_msg = prod.get("pay_msg") or DB_STATE.get("payment_msg", "")
+    pay_msg = prod.get("pay_msg") or DB_STATE.get("payment_msg", DEFAULT_PAYMENT_MSG)
     upi_mode = DB_STATE.get("upi_mode", "autofill")
     direct_qr = DB_STATE.get("direct_qr_photo", "")
     fallback_photo = DB_STATE.get("payment_photo", "")
-    emoji = prod.get("emoji") or get_product_emoji(prod.get("name", ""))
 
     markup = InlineKeyboardMarkup()
     markup.row(InlineKeyboardButton("✅ I have paid", callback_data=f"paid_{prod['id']}_upi"))
     markup.row(InlineKeyboardButton("💎 Pay with Crypto", callback_data=f"crypto_{prod['id']}"))
     markup.row(InlineKeyboardButton("🔙 Back", callback_data="back_home"))
 
-    caption = (
-        f"{emoji} {prod['name']}\n"
-        f"💰 Amount: ₹{amount:g}\n"
-        f"🆔 UPI ID: {upi_id}\n\n"
-        f"{pay_msg}"
-    )[:1024]
+    caption = f"<b>{html.escape(prod['name'])}</b>\n\n{pay_msg}"[:1024]
 
     try:
         if upi_mode == "direct_qr" and direct_qr:
-            bot.send_photo(user_id, direct_qr, caption=caption, reply_markup=markup)
+            bot.send_photo(user_id, direct_qr, caption=caption, reply_markup=markup, parse_mode="HTML")
             return
 
         if upi_mode == "autofill":
             qr_buf = make_qr_bytes(upi_url)
-            bot.send_photo(user_id, InputFile(qr_buf), caption=caption, reply_markup=markup)
+            bot.send_photo(user_id, InputFile(qr_buf), caption=caption, reply_markup=markup, parse_mode="HTML")
             return
 
         if fallback_photo:
-            bot.send_photo(user_id, fallback_photo, caption=caption, reply_markup=markup)
+            bot.send_photo(user_id, fallback_photo, caption=caption, reply_markup=markup, parse_mode="HTML")
             return
 
-        bot.send_message(user_id, caption, reply_markup=markup)
+        bot.send_message(user_id, caption, reply_markup=markup, parse_mode="HTML")
     except Exception as e:
         print(f"[send_normal_upi_payment ERROR] {repr(e)}")
         bot.send_message(user_id, caption, reply_markup=markup)
@@ -602,7 +635,7 @@ def handle_callbacks(call):
         prod_id = data[len("prod_"):]
         prod = next((p for p in DB_STATE.get("products", []) if str(p.get("id")) == str(prod_id)), None)
         if not prod:
-            bot.send_message(user_id, "⚠️ এই প্রোডাক্ট বাটনটি আর পাওয়া যাচ্ছে না। অনুগ্রহ করে /start দিন।")
+            bot.send_message(user_id, "⚠️ This product button is no longer available. Please send /start.")
             return
 
         try:
@@ -622,7 +655,6 @@ def handle_callbacks(call):
             save_db()
 
             exp_str = datetime.datetime.fromtimestamp(qr_info["expires_at"]).strftime("%Y-%m-%d %H:%M")
-            emoji = prod.get("emoji") or get_product_emoji(prod.get("name", ""))
             markup = InlineKeyboardMarkup()
             markup.row(InlineKeyboardButton("🔄 Check Payment Status", callback_data=f"cf_check_{oid}"))
             markup.row(InlineKeyboardButton("💎 Pay with Crypto", callback_data=f"crypto_{prod['id']}"))
@@ -632,13 +664,14 @@ def handle_callbacks(call):
                 user_id,
                 InputFile(io.BytesIO(qr_info["qr_bytes"])),
                 caption=(
-                    f"{emoji} {prod['name']}\n\n"
+                    f"<b>{html.escape(prod['name'])}</b>\n\n"
                     f"💳 Cashfree Dynamic QR\n"
                     f"💰 Amount: ₹{qr_info['amount']:g}\n"
-                    f"🆔 Order ID: {oid}\n"
+                    f"🆔 Order ID: <code>{oid}</code>\n"
                     f"⏳ Valid until: {exp_str}"
                 ),
                 reply_markup=markup,
+                parse_mode="HTML",
             )
             return
 
@@ -646,7 +679,7 @@ def handle_callbacks(call):
             send_normal_upi_payment(user_id, prod)
         except Exception as e:
             print(f"[normal upi error] {repr(e)}")
-            bot.send_message(user_id, "⚠️ পেমেন্ট QR তৈরি করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।")
+            bot.send_message(user_id, "⚠️ Failed to generate payment QR. Please try again.")
 
     elif data.startswith("cf_check_"):
         oid = data[len("cf_check_"):]
@@ -663,14 +696,17 @@ def handle_callbacks(call):
     elif data.startswith("crypto_"):
         prod_id = data[len("crypto_"):]
         prod = next((p for p in DB_STATE.get("products", []) if str(p.get("id")) == str(prod_id)), None)
-        prod_title = f"📌 Product: {prod['name']}\n\n" if prod else ""
-        crypto_text = (prod.get("crypto_msg") if prod else "") or DB_STATE.get("crypto_pay_msg", "")
+        prod_title = f"📌 <b>Product:</b> {html.escape(prod['name'])}\n\n" if prod else ""
+        crypto_text = (prod.get("crypto_msg") if prod else "") or DB_STATE.get("crypto_pay_msg", DEFAULT_CRYPTO_PAY_MSG)
         markup = InlineKeyboardMarkup()
         markup.row(InlineKeyboardButton("✅ I have paid", callback_data=f"paid_{prod_id}_binance"))
         markup.row(InlineKeyboardButton("🔙 Back", callback_data="back_home"))
-        bot.send_message(user_id, f"{prod_title}{crypto_text}", reply_markup=markup)
+        bot.send_message(user_id, f"{prod_title}{crypto_text}", reply_markup=markup, parse_mode="HTML")
 
     elif data.startswith("paid_"):
+        if is_pending_user(user_id):
+            bot.send_message(user_id, "🚫 Your payment screenshot is already being verified. Please wait for admin approval.")
+            return
         parts = data.split("_")
         prod_id = parts[1] if len(parts) > 1 else ""
         pay_type = parts[2] if len(parts) > 2 else "upi"
@@ -696,7 +732,7 @@ def handle_callbacks(call):
             show_main_admin_menu(ADMIN_ID)
         elif data == "adm_set_upi_id":
             user_states[ADMIN_ID] = "ADM_SET_UPI_ID"
-            update_admin_panel(ADMIN_ID, f"✏️ Current UPI ID: {DB_STATE.get('upi_id', DEFAULT_UPI_ID)}\n\nSend new UPI ID:", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data="adm_back_panel")))
+            update_admin_panel(ADMIN_ID, f"✏️ Current UPI ID: <code>{html.escape(DB_STATE.get('upi_id', DEFAULT_UPI_ID))}</code>\n\nSend new UPI ID:", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data="adm_back_panel")))
         elif data == "adm_set_direct_qr":
             user_states[ADMIN_ID] = "ADM_SET_DIRECT_QR"
             update_admin_panel(ADMIN_ID, "📷 Send the Direct QR Photo to save:", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data="adm_back_panel")))
@@ -755,10 +791,10 @@ def handle_callbacks(call):
             update_admin_panel(ADMIN_ID, "🖼️ Send fallback payment photo:", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data="adm_pay_config_menu")))
         elif data == "adm_set_pay_msg":
             user_states[ADMIN_ID] = "ADM_SET_PAY_MSG"
-            update_admin_panel(ADMIN_ID, "📝 Send global payment instructions text:", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data="adm_pay_config_menu")))
+            update_admin_panel(ADMIN_ID, "📝 Send global payment instructions text (wrap in <code>(...)</code> for mono copy):", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data="adm_pay_config_menu")))
         elif data == "adm_set_crypto_msg":
             user_states[ADMIN_ID] = "ADM_SET_CRYPTO_MSG"
-            update_admin_panel(ADMIN_ID, "💎 Send global crypto payment message:", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data="adm_pay_config_menu")))
+            update_admin_panel(ADMIN_ID, "💎 Send global crypto payment message (wrap in <code>(...)</code> for mono copy):", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data="adm_pay_config_menu")))
         elif data == "adm_set_reject_msg":
             user_states[ADMIN_ID] = "ADM_SET_REJECT_MSG"
             update_admin_panel(ADMIN_ID, "❌ Send reject message text:", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data="adm_pay_config_menu")))
@@ -770,8 +806,7 @@ def handle_callbacks(call):
         elif data == "adm_prod_edit_list":
             markup = InlineKeyboardMarkup()
             for p in DB_STATE.get("products", []):
-                emoji = p.get("emoji") or get_product_emoji(p.get("name", ""))
-                markup.row(InlineKeyboardButton(f"{emoji} {p['name']} (₹{get_product_amount(p):g})", callback_data=f"adm_p_edit_{p['id']}"))
+                markup.row(InlineKeyboardButton(f"{p['name']} (₹{get_product_amount(p):g})", callback_data=f"adm_p_edit_{p['id']}"))
             markup.row(InlineKeyboardButton("🔙 Back", callback_data="adm_prod_menu"))
             update_admin_panel(ADMIN_ID, "📌 Select a product to edit:", markup)
         elif data.startswith("adm_p_edit_"):
@@ -785,7 +820,7 @@ def handle_callbacks(call):
             markup.row(InlineKeyboardButton("💳 Edit Normal Pay Text", callback_data=f"adm_ped_paym_{p_id}"))
             markup.row(InlineKeyboardButton("💎 Edit Crypto Pay Text", callback_data=f"adm_ped_cryptom_{p_id}"))
             markup.row(InlineKeyboardButton("🔙 Back", callback_data="adm_prod_edit_list"))
-            update_admin_panel(ADMIN_ID, f"✏️ Editing {prod['name'] if prod else p_id}:", markup)
+            update_admin_panel(ADMIN_ID, f"✏️ Editing {html.escape(prod['name']) if prod else p_id}:", markup)
         elif data.startswith("adm_ped_price_"):
             p_id = data[len("adm_ped_price_"):]
             user_states[ADMIN_ID] = f"EDIT_P_PRICE_{p_id}"
@@ -801,11 +836,11 @@ def handle_callbacks(call):
         elif data.startswith("adm_ped_paym_"):
             p_id = data[len("adm_ped_paym_"):]
             user_states[ADMIN_ID] = f"EDIT_P_PAYM_{p_id}"
-            update_admin_panel(ADMIN_ID, "💳 Send custom normal payment text for this product:", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data=f"adm_p_edit_{p_id}")))
+            update_admin_panel(ADMIN_ID, "💳 Send custom normal payment text (wrap in <code>(...)</code> for mono):", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data=f"adm_p_edit_{p_id}")))
         elif data.startswith("adm_ped_cryptom_"):
             p_id = data[len("adm_ped_cryptom_"):]
             user_states[ADMIN_ID] = f"EDIT_P_CRYPTOM_{p_id}"
-            update_admin_panel(ADMIN_ID, "💎 Send custom crypto payment text for this product:", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data=f"adm_p_edit_{p_id}")))
+            update_admin_panel(ADMIN_ID, "💎 Send custom crypto payment text (wrap in <code>(...)</code> for mono):", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data=f"adm_p_edit_{p_id}")))
         elif data == "adm_prod_pos_list":
             markup = InlineKeyboardMarkup()
             for idx, p in enumerate(sorted(DB_STATE.get("products", []), key=lambda x: x.get("position", 999))):
@@ -852,7 +887,7 @@ def handle_callbacks(call):
                 if vids:
                     markup.row(InlineKeyboardButton("💥 Delete All Videos", callback_data=f"pv_dall_{p_id}"))
                 markup.row(InlineKeyboardButton("🔙 Back", callback_data="adm_prod_del_vid_list"))
-                update_admin_panel(ADMIN_ID, f"🎦 Manage videos for '{prod['name']}':", markup)
+                update_admin_panel(ADMIN_ID, f"🎦 Manage videos for '{html.escape(prod['name'])}':", markup)
         elif data.startswith("pv_see_"):
             _, _, p_id, idx_str = data.split("_", 3)
             idx = int(idx_str)
@@ -916,14 +951,14 @@ def handle_callbacks(call):
             update_admin_panel(ADMIN_ID, "✍️ Send interval in seconds:", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data="adm_autobc_menu")))
         elif data == "adm_view_buyers_list":
             buyers = DB_STATE.get("buyers", [])[-20:]
-            txt = "📦 Recent Buyers\n\n" + ("\n".join(f"• {b['user_id']} — {b['product']} ({b['date']})" for b in buyers) or "No buyers yet.")
+            txt = "📦 <b>Recent Buyers</b>\n\n" + ("\n".join(f"• <code>{b['user_id']}</code> — {html.escape(str(b['product']))} ({b['date']})" for b in buyers) or "No buyers yet.")
             update_admin_panel(ADMIN_ID, txt, InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data="adm_bc_hub_menu")))
         elif data == "adm_backup_menu":
             markup = InlineKeyboardMarkup()
             markup.row(InlineKeyboardButton("📤 Export JSON Backup", callback_data="adm_backup_export"))
             markup.row(InlineKeyboardButton("📥 Restore JSON Backup", callback_data="adm_backup_restore"))
             markup.row(InlineKeyboardButton("🔙 Back", callback_data="adm_bc_hub_menu"))
-            update_admin_panel(ADMIN_ID, "💾 Backup & Restore", markup)
+            update_admin_panel(ADMIN_ID, "💾 <b>Backup & Restore</b>", markup)
         elif data == "adm_backup_export":
             buf = io.BytesIO(json.dumps(DB_STATE, indent=2).encode("utf-8"))
             buf.name = "bot_backup.json"
@@ -953,6 +988,7 @@ def handle_callbacks(call):
                 "product": prod["name"] if prod else prod_id,
                 "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
             })
+            clear_pending_user(buyer_id)
             save_db()
             try:
                 bot.send_message(buyer_id, f"✅ Payment Approved!\n\nLink:\n🔗 {link}")
@@ -961,6 +997,8 @@ def handle_callbacks(call):
             bot.edit_message_caption(f"✅ Confirmed for {buyer_id}", ADMIN_ID, msg_id)
         elif data.startswith("adm_reject_"):
             buyer_id = int(data.split("_", 2)[2])
+            clear_pending_user(buyer_id)
+            save_db()
             try:
                 bot.send_message(buyer_id, DB_STATE.get("reject_msg", "❌ Payment rejected."))
             except Exception:
@@ -968,9 +1006,10 @@ def handle_callbacks(call):
             bot.edit_message_caption(f"❌ Rejected {buyer_id}", ADMIN_ID, msg_id)
         elif data.startswith("adm_block_"):
             buyer_id = int(data.split("_", 2)[2])
+            clear_pending_user(buyer_id)
             if buyer_id not in DB_STATE["blocked_users"]:
                 DB_STATE["blocked_users"].append(buyer_id)
-                save_db()
+            save_db()
             bot.edit_message_caption(f"🚫 Blocked {buyer_id}", ADMIN_ID, msg_id)
 
 @bot.message_handler(content_types=['photo', 'video', 'text', 'document'])
@@ -981,7 +1020,6 @@ def handle_all_inputs(message):
 
     state = user_states.get(user_id, "")
     if user_id == ADMIN_ID and state:
-        # Admin-এর পাঠানো ইনপুট মেসেজ সাথে সাথে ডিলিট (আগের মতোই)
         try:
             bot.delete_message(ADMIN_ID, message.message_id)
         except Exception:
@@ -1025,7 +1063,7 @@ def handle_all_inputs(message):
                 markup = InlineKeyboardMarkup()
                 markup.row(InlineKeyboardButton("✅ Done Adding Videos", callback_data=f"adm_p_finish_{p_id}"))
                 markup.row(InlineKeyboardButton("🔙 Back to Button Menu", callback_data="adm_prod_menu"))
-                update_admin_panel(ADMIN_ID, f"📥 Send more videos for '{prod['name']}'!\n\n✅ Total added: {len(prod['videos'])}", markup)
+                update_admin_panel(ADMIN_ID, f"📥 Send more videos for '{html.escape(prod['name'])}'!\n\n✅ Total added: {len(prod['videos'])}", markup)
             return
         elif state == "ADM_EDIT_WELCOME" and message.text:
             DB_STATE["welcome_msg"] = message.text
@@ -1043,12 +1081,12 @@ def handle_all_inputs(message):
             show_pay_config_menu(ADMIN_ID)
             return
         elif state == "ADM_SET_PAY_MSG" and message.text:
-            DB_STATE["payment_msg"] = message.text
+            DB_STATE["payment_msg"] = format_admin_pay_text(message.text)
             save_db()
             show_pay_config_menu(ADMIN_ID)
             return
         elif state == "ADM_SET_CRYPTO_MSG" and message.text:
-            DB_STATE["crypto_pay_msg"] = message.text
+            DB_STATE["crypto_pay_msg"] = format_admin_pay_text(message.text)
             save_db()
             show_pay_config_menu(ADMIN_ID)
             return
@@ -1064,7 +1102,7 @@ def handle_all_inputs(message):
             DB_STATE["products"].append({
                 "id": new_id,
                 "name": name,
-                "emoji": get_product_emoji(name),
+                "emoji": "",
                 "price": def_amt,
                 "videos": [],
                 "link": "https://example.com",
@@ -1074,7 +1112,7 @@ def handle_all_inputs(message):
             })
             save_db()
             user_states[user_id] = f"ADM_ADD_PROD_LINK_{new_id}"
-            update_admin_panel(ADMIN_ID, f"✅ Created {name} (₹{def_amt:g}). Now send delivery link:", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Cancel", callback_data="adm_prod_menu")))
+            update_admin_panel(ADMIN_ID, f"✅ Created {html.escape(name)} (₹{def_amt:g}). Now send delivery link:", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Cancel", callback_data="adm_prod_menu")))
             return
         elif state.startswith("ADM_ADD_PROD_LINK_") and message.text:
             p_id = state[len("ADM_ADD_PROD_LINK_"):]
@@ -1109,9 +1147,7 @@ def handle_all_inputs(message):
             p_id = state[len("EDIT_P_NAME_"):]
             prod = next((p for p in DB_STATE["products"] if str(p.get("id")) == str(p_id)), None)
             if prod:
-                name = message.text.strip()
-                prod["name"] = name
-                prod["emoji"] = get_product_emoji(name)
+                prod["name"] = message.text.strip()
                 save_db()
             show_main_admin_menu(ADMIN_ID)
             return
@@ -1119,7 +1155,7 @@ def handle_all_inputs(message):
             p_id = state[len("EDIT_P_PAYM_"):]
             prod = next((p for p in DB_STATE["products"] if str(p.get("id")) == str(p_id)), None)
             if prod:
-                prod["pay_msg"] = message.text
+                prod["pay_msg"] = format_admin_pay_text(message.text)
                 save_db()
             show_main_admin_menu(ADMIN_ID)
             return
@@ -1127,7 +1163,7 @@ def handle_all_inputs(message):
             p_id = state[len("EDIT_P_CRYPTOM_"):]
             prod = next((p for p in DB_STATE["products"] if str(p.get("id")) == str(p_id)), None)
             if prod:
-                prod["crypto_msg"] = message.text
+                prod["crypto_msg"] = format_admin_pay_text(message.text)
                 save_db()
             show_main_admin_menu(ADMIN_ID)
             return
@@ -1146,7 +1182,7 @@ def handle_all_inputs(message):
             user_states.pop(ADMIN_ID, None)
             m_type = message.content_type
             f_id = message.photo[-1].file_id if m_type == "photo" else (message.video.file_id if m_type == "video" else (message.document.file_id if m_type == "document" else None))
-            txt = message.caption or message.text or ""
+            txt = format_admin_pay_text(message.caption or message.text or "")
             targets = list(DB_STATE.get("users", [])) if state == "ADM_CUSTOM_BC" else list({b["user_id"] for b in DB_STATE.get("buyers", [])})
             sent, failed = broadcast_to_targets(targets, m_type, f_id, txt)
             update_admin_panel(ADMIN_ID, f"✅ Broadcast done.\n• Sent: {sent}\n• Failed: {failed}", InlineKeyboardMarkup().row(InlineKeyboardButton("🔙 Back", callback_data="adm_bc_hub_menu")))
@@ -1156,7 +1192,7 @@ def handle_all_inputs(message):
             f_id = message.photo[-1].file_id if m_type == "photo" else (message.video.file_id if m_type == "video" else (message.document.file_id if m_type == "document" else None))
             DB_STATE["auto_bc"]["message_type"] = m_type
             DB_STATE["auto_bc"]["file_id"] = f_id
-            DB_STATE["auto_bc"]["text"] = message.caption or message.text or ""
+            DB_STATE["auto_bc"]["text"] = format_admin_pay_text(message.caption or message.text or "")
             save_db()
             user_states.pop(ADMIN_ID, None)
             show_autobc_menu(ADMIN_ID)
@@ -1197,9 +1233,15 @@ def handle_all_inputs(message):
         return
 
     if state.startswith("WAITING_SCREENSHOT_") and message.content_type == 'photo':
+        if is_pending_user(user_id):
+            user_states.pop(user_id, None)
+            bot.send_message(user_id, "🚫 Your payment screenshot is already being verified. Please wait for admin approval.")
+            return
         parts = state.split("_")
         prod_id = parts[2] if len(parts) > 2 else ""
         user_states.pop(user_id, None)
+        mark_pending_user(user_id)
+        save_db()
         bot.send_message(user_id, "⏳ Checking your payment screenshot...")
         photo_id = message.photo[-1].file_id
         adm_markup = InlineKeyboardMarkup()
@@ -1209,6 +1251,9 @@ def handle_all_inputs(message):
             InlineKeyboardButton("BLOCK 🚫", callback_data=f"adm_block_{user_id}")
         )
         bot.send_photo(ADMIN_ID, photo_id, caption=f"📸 Screenshot from {user_id} for product {prod_id}", reply_markup=adm_markup)
+
+    elif message.content_type == 'photo' and is_pending_user(user_id):
+        bot.send_message(user_id, "🚫 Your payment screenshot is already being verified. Please wait for admin approval.")
 
 @app.route("/webhook/cashfree", methods=["POST"])
 def cashfree_webhook():
