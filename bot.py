@@ -491,9 +491,8 @@ def start_command(message):
 
     products = sorted(DB_STATE.get("products", []), key=lambda x: x.get("position", 999))
     for p in products:
-        price_txt = f" • ₹{get_product_amount(p):g}"
         prefix = f"{p['emoji']} " if p.get("emoji") else ""
-        btn_text = f"{prefix}{p['name']}{price_txt}"[:64]
+        btn_text = f"{prefix}{p['name']}"[:64]
         markup.row(InlineKeyboardButton(btn_text, callback_data=f"prod_{p['id']}"))
 
     report_url = DB_STATE.get("report_dm_link", "").strip()
